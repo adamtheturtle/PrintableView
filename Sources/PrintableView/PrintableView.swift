@@ -942,13 +942,19 @@ actor PrintPresentationCoordinator {
 
     @MainActor
     private final class PrintCompletionGate {
-        private var continuation: CheckedContinuation<PrintPresentationResult, Never>?
-        private var finished = false
-        private var timeoutTask: Task<Void, Never>?
+        private enum State {
+            case uninstalled
+            case waiting(CheckedContinuation<PrintPresentationResult, Never>, Task<Void, Never>)
+            case finished
+        }
+
+        private var state = State.uninstalled
 
         func install(_ continuation: CheckedContinuation<PrintPresentationResult, Never>) {
-            self.continuation = continuation
-            timeoutTask = Task { @MainActor in
+            guard case .uninstalled = state else {
+                preconditionFailure("Print completion gate can only be installed once.")
+            }
+            let timeout = Task { @MainActor in
                 do {
                     try await Task.sleep(for: .seconds(600))
                 } catch is CancellationError {
@@ -956,20 +962,20 @@ actor PrintPresentationCoordinator {
                 } catch {
                     return
                 }
-                // Clear the shared controller so a timed-out sheet does not block
-                // later presents after the continuation has already failed.
-                UIPrintInteractionController.shared.dismiss(animated: false)
-                finish(with: .failed("The print UI did not report a result."))
+                finish(with: .failed("The print UI did not report a result."), dismissPanel: true)
             }
+            state = .waiting(continuation, timeout)
         }
 
-        func finish(with result: PrintPresentationResult) {
-            guard !finished else { return }
-            finished = true
-            timeoutTask?.cancel()
-            timeoutTask = nil
-            continuation?.resume(returning: result)
-            continuation = nil
+        func finish(with result: PrintPresentationResult, dismissPanel: Bool = false) {
+            guard case let .waiting(continuation, timeout) = state else { return }
+            state = .finished
+            timeout.cancel()
+            if dismissPanel {
+                // Dismiss before releasing the next queued presentation.
+                UIPrintInteractionController.shared.dismiss(animated: false)
+            }
+            continuation.resume(returning: result)
         }
     }
 
